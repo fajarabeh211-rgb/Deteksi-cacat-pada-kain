@@ -5,6 +5,7 @@ Letakkan app.py satu folder dengan deteksi_cacat_kain.py dan folder dataset (car
 (opsional: .streamlit/config.toml untuk tema warna)
 """
 import os
+import re
 
 import cv2
 import numpy as np
@@ -188,11 +189,32 @@ def annotate(res):
 
 
 # ------------------------------------------------------------------ Dataset
-def list_test_categories(root):
+def test_dir(root):
+    """Folder citra uji: <root>/test, atau folder contoh/ (sampel kecil) jika dataset lengkap tidak ada."""
     t = os.path.join(root, "test")
-    if not os.path.isdir(t):
+    if os.path.isdir(t):
+        return t
+    if root == "carpet" and os.path.isdir("contoh"):
+        return "contoh"
+    return None
+
+
+def list_test_categories(root):
+    t = test_dir(root)
+    if not t:
         return []
     return sorted(d for d in os.listdir(t) if os.path.isdir(os.path.join(t, d)))
+
+
+def cached_evals():
+    """Daftar hasil evaluasi tersimpan: (ambang, jumlah citra, path)."""
+    out = []
+    if os.path.isdir("hasil_eval"):
+        for f in os.listdir("hasil_eval"):
+            m = re.match(r"app_eval_thr([0-9.]+)_n(\d+)\.csv$", f)
+            if m:
+                out.append((float(m.group(1)), int(m.group(2)), os.path.join("hasil_eval", f)))
+    return out
 
 
 def list_images(folder):
@@ -208,11 +230,11 @@ def _eval_store():
 
 def run_evaluation(root, thr):
     cats = list_test_categories(root)
-    jobs = [(c, f) for c in cats for f in list_images(os.path.join(root, "test", c))]
+    jobs = [(c, f) for c in cats for f in list_images(os.path.join(test_dir(root), c))]
     bar = st.progress(0.0, text="Mengevaluasi dataset ...")
     rows = []
     for i, (c, f) in enumerate(jobs, 1):
-        bgr = cv2.imread(os.path.join(root, "test", c, f))
+        bgr = cv2.imread(os.path.join(test_dir(root), c, f))
         res = process_image(bgr, d0=D0, sigma=SIGMA, thr=thr)
         rows.append({"Kategori": c, "File": f, "Label Aktual": "GOOD" if c == "good" else "DEFECT",
                      "Prediksi Model": res["label"], "Skor Anomali": round(res["score"], 2)})
@@ -249,6 +271,21 @@ with st.sidebar:
              '<span>Sensitif</span><span>Standar</span><span>Toleran</span></div>')
         html('<div class="tip">• Kain <b>good</b> keliru cacat → <b>naikkan</b> ambang.<br>'
              '• Cacat tipis terlewat → <b>turunkan</b> ambang.<br>• Nilai awal: <b>5.1</b></div>')
+
+    with st.expander("📁 Dataset & Sampel", expanded=False):
+        ds_root = st.text_input("Folder dataset (carpet)", value="carpet", key="ds_root")
+        cats = list_test_categories(ds_root)
+        if cats:
+            c_sel = st.selectbox("Kategori", cats, format_func=lambda c: NAMA_KATEGORI.get(c, c), key="c_sel")
+            files_sel = list_images(os.path.join(test_dir(ds_root), c_sel))
+            f_sel = st.selectbox("File", files_sel, key="f_sel")
+            if st.button("Uji sampel ini →", key="use_sample", **FIT):
+                st.session_state["sample"] = os.path.join(test_dir(ds_root), c_sel, f_sel)
+            if st.session_state["sample"] and st.button("Hapus sampel", key="clr_sample", **FIT):
+                st.session_state["sample"] = None
+        else:
+            html('<div class="tip">Folder <b>carpet/test</b> tidak ditemukan. Jalankan aplikasi dari folder '
+                 'proyek yang berisi <b>carpet</b>, atau isi path lengkapnya.</div>')
 
     with st.expander("🧩 Tahapan Pengolahan Citra"):
         html("""<div class="steps-s">
@@ -371,28 +408,42 @@ tersedia di tab <b>Evaluasi MVTec</b>.</div>""")
 # ================================================================== TAB: EVALUASI
 def tab_evaluasi():
     root = st.session_state.get("ds_root", "carpet")
-    html(f'<div class="ph"><div><div class="t" style="font-size:1.3rem">📊 Tolok Ukur &amp; Evaluasi Dataset MVTec AD</div>'
-         f'<div class="sub">Hasil evaluasi pada citra uji kategori <i>carpet</i> dengan parameter ambang {thr:.1f}</div></div></div>')
-
     cats = list_test_categories(root)
-    if not cats:
-        html('<div class="note">Folder <b>carpet/test</b> tidak ditemukan. Jalankan aplikasi dari folder proyek yang berisi '
-             '<b>carpet</b>, atau isi path folder dataset di sidebar (menu <b>Dataset &amp; Sampel</b>).</div>')
+    sample_mode = test_dir(root) == "contoh"
+    cached = cached_evals()
+    thr_e = thr
+    df = None
+
+    if cats and not sample_mode:
+        # dataset lengkap tersedia: evaluasi otomatis, hasil disimpan
+        n_img = sum(len(list_images(os.path.join(test_dir(root), c))) for c in cats)
+        store = _eval_store()
+        key = (os.path.abspath(root), round(thr, 2), n_img)
+        if key not in store:
+            cache_file = os.path.join("hasil_eval", f"app_eval_thr{thr:.1f}_n{n_img}.csv")
+            if os.path.isfile(cache_file):
+                store[key] = pd.read_csv(cache_file)          # tampil instan
+            else:
+                store[key] = run_evaluation(root, thr)         # otomatis, sekali saja
+                os.makedirs("hasil_eval", exist_ok=True)
+                store[key].to_csv(cache_file, index=False)
+        df = store[key]
+    elif cached:
+        # dataset tidak ada di server ini: tampilkan hasil evaluasi tersimpan
+        thr_e, n_c, path = min(cached, key=lambda c: (abs(c[0] - thr), -c[1]))
+        df = pd.read_csv(path)
+        extra = "" if abs(thr_e - thr) < 1e-6 else f" Ambang di sidebar ({thr:.1f}) berbeda dengan hasil tersimpan."
+        html(f'<div class="note">ℹ️ Menampilkan hasil evaluasi tersimpan (ambang <b>{thr_e:.1f}</b>, {n_c} citra uji). '
+             f'Dataset lengkap tidak tersedia di server ini, sehingga evaluasi tidak dijalankan ulang.{extra}</div>')
+    else:
+        html(f'<div class="ph"><div><div class="t" style="font-size:1.3rem">📊 Tolok Ukur &amp; Evaluasi Dataset MVTec AD</div></div></div>')
+        html('<div class="note">Hasil evaluasi belum tersedia. Jalankan aplikasi di komputer yang memiliki folder <b>carpet/test</b> '
+             'sekali, lalu bawa berkas <b>hasil_eval/app_eval_*.csv</b> ke server.</div>')
         return
 
-    n_img = sum(len(list_images(os.path.join(root, "test", c))) for c in cats)
-    store = _eval_store()
-    key = (os.path.abspath(root), round(thr, 2), n_img)
-    if key not in store:
-        cache_dir = "hasil_eval"
-        cache_file = os.path.join(cache_dir, f"app_eval_thr{thr:.1f}_n{n_img}.csv")
-        if os.path.isfile(cache_file):
-            store[key] = pd.read_csv(cache_file)          # tampil instan
-        else:
-            store[key] = run_evaluation(root, thr)         # otomatis, sekali saja
-            os.makedirs(cache_dir, exist_ok=True)
-            store[key].to_csv(cache_file, index=False)
-    df = store[key]
+    cats = sorted(df["Kategori"].unique())
+    html(f'<div class="ph"><div><div class="t" style="font-size:1.3rem">📊 Tolok Ukur &amp; Evaluasi Dataset MVTec AD</div>'
+         f'<div class="sub">Hasil evaluasi pada citra uji kategori <i>carpet</i> dengan parameter ambang {thr_e:.1f}</div></div></div>')
 
     pos, neg = df[df["Label Aktual"] == "DEFECT"], df[df["Label Aktual"] == "GOOD"]
     tp = int((pos["Prediksi Model"] == "DEFECT").sum()); fn = len(pos) - tp
@@ -421,7 +472,7 @@ def tab_evaluasi():
 <tr><td class="lab">Aktual: DEFECT ({len(pos)})</td>
 <td class="c badc"><div class="n">{fn}</div><div class="l">Terlewat (Miss)</div></td>
 <td class="c good"><div class="n">{tp}</div><div class="l">True Positive ({rec:.1f}%)</div></td></tr></table>
-<div class="note">• Ambang <b>{thr:.1f}</b> mendeteksi <b>{tp} dari {len(pos)}</b> cacat ({rec:.1f}%) dengan
+<div class="note">• Ambang <b>{thr_e:.1f}</b> mendeteksi <b>{tp} dari {len(pos)}</b> cacat ({rec:.1f}%) dengan
 <b>{fp} false alarm</b> dari {len(neg)} kain baik.</div></div>"""
 
     bars = ""
