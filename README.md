@@ -1,1 +1,0 @@
-# Deteksi-cacat-pada-kain
