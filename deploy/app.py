@@ -26,6 +26,16 @@ NAMA_KATEGORI = {
     "thread": "Cacat Benang (Thread)",
 }
 
+# Semua path relatif dihitung dari lokasi app.py, supaya tetap benar walau app.py berada di subfolder repositori
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONTOH_DIR = os.path.join(APP_DIR, "contoh")
+EVAL_DIR = os.path.join(APP_DIR, "hasil_eval")
+
+
+def abs_root(root):
+    return root if os.path.isabs(root) else os.path.join(APP_DIR, root)
+
+
 # kompatibel dengan versi Streamlit lama maupun baru
 _v = tuple(int(x) for x in st.__version__.split(".")[:2])
 FIT = {"width": "stretch"} if _v >= (1, 50) else {"use_container_width": True}
@@ -191,11 +201,11 @@ def annotate(res):
 # ------------------------------------------------------------------ Dataset
 def test_dir(root):
     """Folder citra uji: <root>/test, atau folder contoh/ (sampel kecil) jika dataset lengkap tidak ada."""
-    t = os.path.join(root, "test")
+    t = os.path.join(abs_root(root), "test")
     if os.path.isdir(t):
         return t
-    if root == "carpet" and os.path.isdir("contoh"):
-        return "contoh"
+    if root == "carpet" and os.path.isdir(CONTOH_DIR):
+        return CONTOH_DIR
     return None
 
 
@@ -209,11 +219,11 @@ def list_test_categories(root):
 def cached_evals():
     """Daftar hasil evaluasi tersimpan: (ambang, jumlah citra, path)."""
     out = []
-    if os.path.isdir("hasil_eval"):
-        for f in os.listdir("hasil_eval"):
+    if os.path.isdir(EVAL_DIR):
+        for f in os.listdir(EVAL_DIR):
             m = re.match(r"app_eval_thr([0-9.]+)_n(\d+)\.csv$", f)
             if m:
-                out.append((float(m.group(1)), int(m.group(2)), os.path.join("hasil_eval", f)))
+                out.append((float(m.group(1)), int(m.group(2)), os.path.join(EVAL_DIR, f)))
     return out
 
 
@@ -409,7 +419,7 @@ tersedia di tab <b>Evaluasi MVTec</b>.</div>""")
 def tab_evaluasi():
     root = st.session_state.get("ds_root", "carpet")
     cats = list_test_categories(root)
-    sample_mode = test_dir(root) == "contoh"
+    sample_mode = test_dir(root) == CONTOH_DIR
     cached = cached_evals()
     thr_e = thr
     df = None
@@ -418,14 +428,14 @@ def tab_evaluasi():
         # dataset lengkap tersedia: evaluasi otomatis, hasil disimpan
         n_img = sum(len(list_images(os.path.join(test_dir(root), c))) for c in cats)
         store = _eval_store()
-        key = (os.path.abspath(root), round(thr, 2), n_img)
+        key = (abs_root(root), round(thr, 2), n_img)
         if key not in store:
-            cache_file = os.path.join("hasil_eval", f"app_eval_thr{thr:.1f}_n{n_img}.csv")
+            cache_file = os.path.join(EVAL_DIR, f"app_eval_thr{thr:.1f}_n{n_img}.csv")
             if os.path.isfile(cache_file):
                 store[key] = pd.read_csv(cache_file)          # tampil instan
             else:
                 store[key] = run_evaluation(root, thr)         # otomatis, sekali saja
-                os.makedirs("hasil_eval", exist_ok=True)
+                os.makedirs(EVAL_DIR, exist_ok=True)
                 store[key].to_csv(cache_file, index=False)
         df = store[key]
     elif cached:
